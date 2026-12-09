@@ -1,6 +1,7 @@
 import bcrypt from 'bcrypt';
 import { validationResult } from "express-validator";
 import jwt from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
 
 import Config from '../../config/config.js';
 import Logger from "../../utils/logger.js";
@@ -9,9 +10,11 @@ import { generateCode, saltRounds } from "../../utils/util.js"
 import { sendEmailWithTemplate } from '../email/email.js';
 import { USER_EMAIL_TEMPLATE_NAMES } from '../email/emails/user.js';
 
-import { User, UserSetting, Token, Keybinding } from '../../models/index.js'
+import { User, UserSetting, Keybinding } from '../../models/index.js'
 
 import { presentMany } from '../../presenters/keybindings.js';
+
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 
 export const login = async (req, res) => {
@@ -19,7 +22,7 @@ export const login = async (req, res) => {
 
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
-    Logger.error(`We have Errors: ${errors.array()}`)
+    Logger.error(`We have Errors: ${JSON.stringify(errors.array(), null, 2)}`)
     return res.status(422).json({ error: errors.array() });
   }
   const { email, password } = req.body;
@@ -45,7 +48,35 @@ export const login = async (req, res) => {
         .json({ code: "USER005", message: "User Not Confirmed" });
     }
 
-    const valid = await bcrypt.compare(password, user.encryptedPassword);
+    // Handle both old and new field names for backward compatibility
+    const encryptedPassword = user.encrypted_password || user.encryptedPassword;
+
+    if (!encryptedPassword) {
+      Logger.error('No password found for user');
+      return res
+        .status(400)
+        .json({ code: "USER004", message: "Error Logging In User" });
+    }
+
+    // Auto-migrate old field names to new ones if needed
+    const needsMigration = user.encryptedPassword && !user.encrypted_password;
+    if (needsMigration) {
+      Logger.info(`Auto-migrating user ${user._id} from old field names to new ones`);
+      const migrationFields = {};
+
+      if (user.encryptedPassword) migrationFields.encrypted_password = user.encryptedPassword;
+      if (user.passwordChangedAt) migrationFields.password_changed_at = user.passwordChangedAt;
+      if (user.accessLevel) migrationFields.access_level = user.accessLevel;
+      if (user.confirmCode) migrationFields.confirm_code = user.confirmCode;
+      if (user.resetCode) migrationFields.reset_code = user.resetCode;
+      if (user.resetPassword !== undefined) migrationFields.reset_password = user.resetPassword;
+      if (user.resetTime) migrationFields.reset_time = user.resetTime;
+
+      await User.updateOne({ _id: user._id }, migrationFields);
+      Logger.info(`Auto-migration completed for user ${user._id}`);
+    }
+
+    const valid = await bcrypt.compare(password, encryptedPassword);
 
     if (!valid) {
       Logger.error('Invalid Password');
@@ -67,25 +98,35 @@ export const login = async (req, res) => {
 
     }
 
-    Logger.verbose(`Logging in user ${email} with accessLevel ${user.accessLevel}`);
+    Logger.verbose(`Logging in user ${email} with access_level ${user.access_level}`);
 
     const token = jwt.sign(
       {
-        accessLevel: user.accessLevel,
+        accessLevel: user.access_level,
         user_id: user._id
       },
       process.env.TOKEN_SECRET,
       { expiresIn: process.env.TOKEN_EXPIRATION });
     console.log('token', token);
-    //store token in db
-    await Token.create({ user_id: user._id, token, token_type: 'verification' });
-
     //get keybindings
     const keybindings = await Keybinding.find({ user_id: user._id }).populate('version');
 
+    // Convert snake_case to camelCase for frontend
+    const userResponse = {
+      _id: user._id,
+      email: user.email,
+      username: user.username,
+      confirmed: user.confirmed,
+      description: user.description,
+      favoriteClass: user.favorite_class,
+      access_level: user.access_level,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt
+    };
+
     //return with user model, token and user settings
     const payload = {
-      user,
+      user: userResponse,
       token,
       userSettings,
       keybindings: presentMany(keybindings)
@@ -138,14 +179,14 @@ export const register = async (req, res) => {
     console.log('about to hash')
     //hash the password
     const passwordSalt = await bcrypt.genSalt(saltRounds);
-    const encryptedPassword = await bcrypt.hash(password, passwordSalt);
-    const confirmCode = generateCode();
+    const encrypted_password = await bcrypt.hash(password, passwordSalt);
+    const confirm_code = generateCode();
     // store the emails and usernames all lowercase
     const newUser = {
       email: email.toLowerCase(),
       username: username.toLowerCase(),
-      encryptedPassword,
-      confirmCode
+      encrypted_password,
+      confirm_code
     };
 
     Logger.verbose(`Creating User with email: ${email} and username: ${username}`)
@@ -160,7 +201,7 @@ export const register = async (req, res) => {
 
     const data = {
       email: createdUser.email,
-      link: `${Config.feURL}/confirmation?confirmCode=${confirmCode}`,
+      link: `${Config.feURL}/confirmation?confirmCode=${confirm_code}`,
     };
 
     const to = createdUser.email;
@@ -189,7 +230,7 @@ export const confirmUser = async (req, res) => {
     }
 
     const { confirmCode } = req.body;
-    const user = await User.find({ confirmCode })
+    const user = await User.find({ confirm_code: confirmCode })
 
     if (!user || user.length != 1) {
       Logger.error('User Not Found');
@@ -269,23 +310,33 @@ export const refreshAccessToken = async (req, res) => {
 
     const token = jwt.sign(
       {
-        accessLevel: user.accessLevel,
+        accessLevel: user.access_level,
         user_id: user._id
       },
       process.env.TOKEN_SECRET,
       { expiresIn: process.env.TOKEN_EXPIRATION });
-
-    //store token in db
-    await Token.create({ user_id: user._id, token, token_type: 'verification' });
 
     Logger.info('Refreshed Token Successfully');
 
     //get keybindings
     const keybindings = await Keybinding.find({ user_id: user._id }).populate('version');
 
+    // Convert snake_case to camelCase for frontend
+    const userResponse = {
+      _id: user._id,
+      email: user.email,
+      username: user.username,
+      confirmed: user.confirmed,
+      description: user.description,
+      favoriteClass: user.favorite_class,
+      access_level: user.access_level,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt
+    };
+
     //return with user model, token and user settings
     const payload = {
-      user,
+      user: userResponse,
       token,
       userSettings,
       keybindings: presentMany(keybindings)
@@ -339,9 +390,9 @@ export const forgotPassword = async (req, res) => {
     let updatedUser = await User.updateOne(
       { _id: user._id },
       {
-        resetCode: newCode,
-        resetPassword: true,
-        resetTime: now,
+        reset_code: newCode,
+        reset_password: true,
+        reset_time: now,
       }
     );
 
@@ -349,7 +400,7 @@ export const forgotPassword = async (req, res) => {
 
     Logger.verbose(`user.email = ${user.email}`);
     Logger.verbose(`user.username =  ${user.username}`);
-    Logger.verbose(`user.resetCode = ${newCode}`);
+    Logger.verbose(`user.reset_code = ${newCode}`);
 
     let resetLink = `${Config.feURL}/reset-password?rc=${newCode}`;
     Logger.info(`resetLink = ${resetLink}`);
@@ -382,7 +433,7 @@ export const setNewPassword = async (req, res) => {
   const errors = validationResult(req);
   console.log('errors', errors.array());
   if (!errors.isEmpty()) {
-    Logger.error(`We have Errors: ${errors.array()}`)
+    Logger.error(`We have Errors: ${JSON.stringify(errors.array(), null, 2)}`)
     return res.status(422).json({ error: errors.array() });
   }
 
@@ -392,7 +443,7 @@ export const setNewPassword = async (req, res) => {
 
     console.log('req.body', req.body);
 
-    const users = await User.find({ resetCode });
+    const users = await User.find({ reset_code: resetCode });
 
     if (!users || users.length === 0) {
       Logger.error('User Not Found');
@@ -410,7 +461,7 @@ export const setNewPassword = async (req, res) => {
     }
     const user = users[0]; //should be first
 
-    if (user.resetPassword === false) {
+    if (user.reset_password === false) {
       return res
         .status(400)
         .json({ code: "USER011", message: "Reset Code Already Used" });
@@ -421,7 +472,7 @@ export const setNewPassword = async (req, res) => {
     const now = new Date();
     const TWENTYFOUR_HOURS = 60 * 60 * 1000 * 24;
 
-    if (!(now - user.resetTime < TWENTYFOUR_HOURS)) {
+    if (!(now - user.reset_time < TWENTYFOUR_HOURS)) {
       Logger.error('Reset Time is Invalid');
       return res
         .status(400)
@@ -430,9 +481,13 @@ export const setNewPassword = async (req, res) => {
 
     //hash the password
     const passwordSalt = await bcrypt.genSalt(saltRounds);
-    const encryptedPassword = await bcrypt.hash(newPassword, passwordSalt);
+    const encrypted_password = await bcrypt.hash(newPassword, passwordSalt);
 
-    await User.updateOne({ _id: user._id }, { encryptedPassword, resetPassword: false });
+    await User.updateOne({ _id: user._id }, {
+      encrypted_password,
+      reset_password: false,
+      password_changed_at: new Date()
+    });
 
     Logger.info('Reset Password Successful');
 
@@ -459,13 +514,118 @@ export const setNewPassword = async (req, res) => {
 
 }
 
+export const googleSignIn = async (req, res) => {
+  Logger.verbose('Inside Google Sign-In');
+
+  try {
+    const { credential } = req.body;
+
+    if (!credential) {
+      return res
+        .status(400)
+        .json({ code: "GOOGLE001", message: "Missing Google credential" });
+    }
+
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+
+    const payload = ticket.getPayload();
+    const { sub: googleId, email, name, email_verified } = payload;
+
+    if (!email_verified) {
+      return res
+        .status(400)
+        .json({ code: "GOOGLE002", message: "Google email not verified" });
+    }
+
+    let user = await User.findOne({ email: email.toLowerCase() });
+
+    if (user) {
+      if (!user.google_id) {
+        user.google_id = googleId;
+        user.auth_provider = user.encrypted_password ? user.auth_provider : 'google';
+        user.confirmed = true;
+        await user.save();
+        Logger.info(`Linked Google account to existing user ${user._id}`);
+      }
+    } else {
+      const username = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_');
+
+      let uniqueUsername = username;
+      let suffix = 1;
+      while (await User.findOne({ username: uniqueUsername })) {
+        uniqueUsername = `${username}_${suffix}`;
+        suffix++;
+      }
+
+      user = await User.create({
+        email: email.toLowerCase(),
+        username: uniqueUsername,
+        google_id: googleId,
+        auth_provider: 'google',
+        confirmed: true,
+      });
+
+      Logger.info(`Created new Google user ${user._id} with username ${uniqueUsername}`);
+    }
+
+    let userSettings = await UserSetting.findOne({ user_id: user._id });
+
+    if (!userSettings) {
+      userSettings = await UserSetting.create({
+        scheme: "light",
+        user_id: user._id,
+      });
+    }
+
+    const token = jwt.sign(
+      {
+        accessLevel: user.access_level,
+        user_id: user._id
+      },
+      process.env.TOKEN_SECRET,
+      { expiresIn: process.env.TOKEN_EXPIRATION }
+    );
+
+    const keybindings = await Keybinding.find({ user_id: user._id }).populate('version');
+
+    const userResponse = {
+      _id: user._id,
+      email: user.email,
+      username: user.username,
+      confirmed: user.confirmed,
+      description: user.description,
+      favoriteClass: user.favorite_class,
+      access_level: user.access_level,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt
+    };
+
+    const responsePayload = {
+      user: userResponse,
+      token,
+      userSettings,
+      keybindings: presentMany(keybindings)
+    };
+
+    return res.status(200).send(responsePayload);
+  } catch (e) {
+    Logger.error(`Error in Google Sign-In: ${e.message}`);
+    return res
+      .status(500)
+      .json({ code: "GOOGLE003", message: "Error signing in with Google" });
+  }
+};
+
 export const changePassword = async (req, res) => {
 
   Logger.info('inside changePassword');
 
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
-    Logger.error(`We have Errors: ${errors.array()}`)
+    Logger.error(`We have Errors: ${JSON.stringify(errors.array(), null, 2)}`)
     return res.status(422).json({ error: errors.array() });
   }
 
@@ -493,7 +653,35 @@ export const changePassword = async (req, res) => {
     }
 
     //make sure its the right old password
-    const valid = await bcrypt.compare(oldPassword, user.encryptedPassword);
+    // Handle both old and new field names for backward compatibility
+    const encryptedPassword = user.encrypted_password || user.encryptedPassword;
+
+    if (!encryptedPassword) {
+      Logger.error('No password found for user');
+      return res
+        .status(400)
+        .json({ code: "USER013", message: "Error Changing Password: No password found" });
+    }
+
+    // Auto-migrate old field names to new ones if needed
+    const needsMigration = user.encryptedPassword && !user.encrypted_password;
+    if (needsMigration) {
+      Logger.info(`Auto-migrating user ${user._id} from old field names to new ones`);
+      const migrationFields = {};
+
+      if (user.encryptedPassword) migrationFields.encrypted_password = user.encryptedPassword;
+      if (user.passwordChangedAt) migrationFields.password_changed_at = user.passwordChangedAt;
+      if (user.accessLevel) migrationFields.access_level = user.accessLevel;
+      if (user.confirmCode) migrationFields.confirm_code = user.confirmCode;
+      if (user.resetCode) migrationFields.reset_code = user.resetCode;
+      if (user.resetPassword !== undefined) migrationFields.reset_password = user.resetPassword;
+      if (user.resetTime) migrationFields.reset_time = user.resetTime;
+
+      await User.updateOne({ _id: user._id }, migrationFields);
+      Logger.info(`Auto-migration completed for user ${user._id}`);
+    }
+
+    const valid = await bcrypt.compare(oldPassword, encryptedPassword);
 
     if (!valid) {
       Logger.error('Invalid Password');
@@ -505,9 +693,10 @@ export const changePassword = async (req, res) => {
     Logger.info(`Setting new password for user ${user._id}`);
 
     const passwordSalt = await bcrypt.genSalt(saltRounds);
-    const encryptedPassword = await bcrypt.hash(newPassword, passwordSalt);
+    const encrypted_password = await bcrypt.hash(newPassword, passwordSalt);
 
-    user.encryptedPassword = encryptedPassword;
+    user.encrypted_password = encrypted_password;
+    user.password_changed_at = new Date();
     await user.save();
 
     Logger.info('Change Password Successful');
@@ -522,7 +711,11 @@ export const changePassword = async (req, res) => {
 
     sendEmailWithTemplate(USER_EMAIL_TEMPLATE_NAMES.changePassword, to, data);
 
-    return res.status(200).json({ changed: true, message: "Change Password Successful" });
+    return res.status(200).json({
+      changed: true,
+      message: "Change Password Successful",
+      passwordChangedAt: user.password_changed_at
+    });
 
   } catch (e) {
     Logger.error('Error Changing Password')

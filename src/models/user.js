@@ -16,34 +16,54 @@ const userSchema = Schema({
     type: Boolean,
     default: false,
   },
-  confirmCode: {
+  confirm_code: {
     type: String,
   },
-  firstName: {
+  reset_code: {
     type: String,
   },
-  lastName: {
-    type: String,
-  },
-  resetCode: {
-    type: String,
-  },
-  resetPassword: {
+  reset_password: {
     type: Boolean,
   },
-  resetTime: {
+  reset_time: {
     type: Date,
   },
-  encryptedPassword: {
+  encrypted_password: {
     type: String,
   },
-  accessLevel: {
+  password_changed_at: {
+    type: Date,
+    default: null,
+  },
+  username_changes: {
+    type: [Date],
+    default: [],
+  },
+  description: {
+    type: String,
+    default: '',
+    maxlength: 500,
+  },
+  favorite_class: {
+    type: String,
+    default: null,
+  },
+  access_level: {
     type: Number,
     default: 1,
     // 1-user
     // 2-
     // 3-
     // 4-
+  },
+  google_id: {
+    type: String,
+    default: null,
+  },
+  auth_provider: {
+    type: String,
+    enum: ['local', 'google'],
+    default: 'local',
   }
 }, {
   timestamps: true
